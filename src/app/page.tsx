@@ -1,6 +1,8 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
+import { supabase, type Player as DBPlayer, type Match as DBMatch } from '@/lib/supabase'
+
 
 interface Player {
   id: string
@@ -13,6 +15,7 @@ interface Matchup {
   team1: Player[]
   team2: Player[]
   winner: 1 | 2 | null
+  k_factor?: number
 }
 
 export default function Home() {
@@ -21,6 +24,10 @@ export default function Home() {
   const [gameMode, setGameMode] = useState<'1v1' | '2v2' | null>(null)
   const [currentMatchup, setCurrentMatchup] = useState<Matchup | null>(null)
   const [gameHistory, setGameHistory] = useState<Matchup[]>([])
+  const [loading, setLoading] = useState(true)
+  const [kFactor, setKFactor] = useState(32)
+
+
   
   // New state for manual matchup selection
   const [selectedTeam1, setSelectedTeam1] = useState<Player[]>([])
@@ -31,21 +38,121 @@ export default function Home() {
   const [selectedPlayersForElo, setSelectedPlayersForElo] = useState<Player[]>([])
   const [isSelectingEloMatchup, setIsSelectingEloMatchup] = useState(false)
 
-  const addPlayer = () => {
-    if (newPlayerName.trim() === '') return
-    
-    const newPlayer: Player = {
-      id: Date.now().toString(),
-      name: newPlayerName.trim(),
-      elo: 1000
+
+  useEffect(() => {
+    loadPlayers()
+    loadMatchHistory()
+  }, [])
+
+  const loadPlayers = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('players')
+        .select('*')
+        .order('elo', { ascending: false })
+
+      if (error) {
+        console.error('Error loading players:', error)
+        return
+      }
+
+      setPlayers(data || [])
+    } catch (error) {
+      console.error('Error loading players:', error)
+    } finally {
+      setLoading(false)
     }
-    
-    setPlayers([...players, newPlayer])
-    setNewPlayerName('')
   }
 
-  const removePlayer = (id: string) => {
-    setPlayers(players.filter(player => player.id !== id))
+  const loadMatchHistory = async () => {
+    try {
+      const { data, error } = await supabase
+        .from('matches')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(10)
+
+      if (error) {
+        console.error('Error loading match history:', error)
+        return
+      }
+
+      // Convert database matches to UI format
+      const formattedHistory: Matchup[] = []
+      for (const match of data || []) {
+        // Get player details for each match
+        const allPlayerIds = [...match.team1_players, ...match.team2_players]
+        const { data: matchPlayers } = await supabase
+          .from('players')
+          .select('*')
+          .in('id', allPlayerIds)
+
+        if (matchPlayers) {
+          const team1 = match.team1_players.map((id: string) => 
+            matchPlayers.find(p => p.id === id)
+          ).filter(Boolean)
+          
+          const team2 = match.team2_players.map((id: string) => 
+            matchPlayers.find(p => p.id === id)
+          ).filter(Boolean)
+
+          formattedHistory.push({
+            id: match.id,
+            team1,
+            team2,
+            winner: match.winner,
+            k_factor: match.k_factor
+          })
+        }
+      }
+
+      setGameHistory(formattedHistory)
+    } catch (error) {
+      console.error('Error loading match history:', error)
+    }
+  }
+
+  const addPlayer = async () => {
+    if (newPlayerName.trim() === '') return
+    
+    try {
+      const { data, error } = await supabase
+        .from('players')
+        .insert([{ name: newPlayerName.trim() }])
+        .select()
+        .single()
+
+      if (error) {
+        console.error('Error adding player:', error)
+        if (error.code === '23505') {
+          alert('Player name already exists!')
+        }
+        return
+      }
+
+      setPlayers([...players, data])
+      setNewPlayerName('')
+    } catch (error) {
+      console.error('Error adding player:', error)
+    }
+  }
+
+  const removePlayer = async (id: string) => {
+    try {
+      const { error } = await supabase
+        .from('players')
+        .delete()
+        .eq('id', id)
+
+      if (error) {
+        console.error('Error removing player:', error)
+        return
+      }
+
+      setPlayers(players.filter(player => player.id !== id))
+    } catch (error) {
+      console.error('Error removing player:', error)
+    }
   }
 
   // ELO Calculation Functions
@@ -163,48 +270,103 @@ export default function Home() {
   }
 
   // Handle winner selection and ELO updates
-  const selectWinner = (winnerTeam: 1 | 2) => {
+  const selectWinner = async (winnerTeam: 1 | 2) => {
     if (!currentMatchup) return
+  
+    try {
+      // Calculate team ELOs (average for 2v2)
+      const team1Elo = currentMatchup.team1.reduce((sum, p) => sum + p.elo, 0) / currentMatchup.team1.length
+      const team2Elo = currentMatchup.team2.reduce((sum, p) => sum + p.elo, 0) / currentMatchup.team2.length
+  
+      // Calculate expected scores
+      const team1Expected = calculateExpectedScore(team1Elo, team2Elo)
+      const team2Expected = calculateExpectedScore(team2Elo, team1Elo)
+  
+      // Determine actual scores (1 for win, 0 for loss)
+      const team1Score = winnerTeam === 1 ? 1 : 0
+      const team2Score = winnerTeam === 2 ? 1 : 0
+  
+      // Store ELO values before update
+      const team1EloBefore = currentMatchup.team1.map(p => p.elo)
+      const team2EloBefore = currentMatchup.team2.map(p => p.elo)
+  
+      // Calculate new ELO values using the custom K-factor
+      const team1EloAfter = currentMatchup.team1.map(p => 
+        calculateNewElo(p.elo, team1Expected, team1Score, kFactor)
+      )
+      const team2EloAfter = currentMatchup.team2.map(p => 
+        calculateNewElo(p.elo, team2Expected, team2Score, kFactor)
+      )
 
-    // Calculate team ELOs (average for 2v2)
-    const team1Elo = currentMatchup.team1.reduce((sum, p) => sum + p.elo, 0) / currentMatchup.team1.length
-    const team2Elo = currentMatchup.team2.reduce((sum, p) => sum + p.elo, 0) / currentMatchup.team2.length
-
-    // Calculate expected scores
-    const team1Expected = calculateExpectedScore(team1Elo, team2Elo)
-    const team2Expected = calculateExpectedScore(team2Elo, team1Elo)
-
-    // Determine actual scores (1 for win, 0 for loss)
-    const team1Score = winnerTeam === 1 ? 1 : 0
-    const team2Score = winnerTeam === 2 ? 1 : 0
-
-    // Update player ELOs
-    const updatedPlayers = players.map(player => {
-      const isInTeam1 = currentMatchup.team1.some(p => p.id === player.id)
-      const isInTeam2 = currentMatchup.team2.some(p => p.id === player.id)
-
-      if (isInTeam1) {
-        return {
-          ...player,
-          elo: calculateNewElo(player.elo, team1Expected, team1Score)
-        }
-      } else if (isInTeam2) {
-        return {
-          ...player,
-          elo: calculateNewElo(player.elo, team2Expected, team2Score)
-        }
+      // Update players in database
+      const playerUpdates = []
+      
+      for (let i = 0; i < currentMatchup.team1.length; i++) {
+        const player = currentMatchup.team1[i]
+        playerUpdates.push(
+          supabase
+            .from('players')
+            .update({ elo: team1EloAfter[i], updated_at: new Date().toISOString() })
+            .eq('id', player.id)
+        )
       }
-      return player
-    })
 
-    setPlayers(updatedPlayers)
+      for (let i = 0; i < currentMatchup.team2.length; i++) {
+        const player = currentMatchup.team2[i]
+        playerUpdates.push(
+          supabase
+            .from('players')
+            .update({ elo: team2EloAfter[i], updated_at: new Date().toISOString() })
+            .eq('id', player.id)
+        )
+      }
 
-    // Add to history
-    const completedMatchup = { ...currentMatchup, winner: winnerTeam }
-    setGameHistory([completedMatchup, ...gameHistory])
+      // Execute all player updates
+      await Promise.all(playerUpdates)
 
-    // Clear current matchup
-    setCurrentMatchup(null)
+      // Save match to database
+      const { error: matchError } = await supabase
+        .from('matches')
+        .insert([{
+          team1_players: currentMatchup.team1.map(p => p.id),
+          team2_players: currentMatchup.team2.map(p => p.id),
+          winner: winnerTeam,
+          team1_elo_before: team1EloBefore,
+          team2_elo_before: team2EloBefore,
+          team1_elo_after: team1EloAfter,
+          team2_elo_after: team2EloAfter,
+          k_factor: kFactor
+        }])
+
+      if (matchError) {
+        console.error('Error saving match:', matchError)
+      }
+
+      // Update local state
+      const updatedPlayers = players.map(player => {
+        const team1Index = currentMatchup.team1.findIndex(p => p.id === player.id)
+        const team2Index = currentMatchup.team2.findIndex(p => p.id === player.id)
+
+        if (team1Index !== -1) {
+          return { ...player, elo: team1EloAfter[team1Index] }
+        } else if (team2Index !== -1) {
+          return { ...player, elo: team2EloAfter[team2Index] }
+        }
+        return player
+      })
+
+      setPlayers(updatedPlayers)
+
+      // Add to local history
+      const completedMatchup = { ...currentMatchup, winner: winnerTeam }
+      setGameHistory([completedMatchup, ...gameHistory.slice(0, 9)]) // Keep only 10 most recent
+
+      // Clear current matchup
+      setCurrentMatchup(null)
+
+    } catch (error) {
+      console.error('Error updating match result:', error)
+    }
   }
 
   // Get available players for manual selection
@@ -221,6 +383,14 @@ export default function Home() {
   const playersPerTeam = gameMode === '1v1' ? 1 : 2
   const canCreateMatchup = selectedTeam1.length === playersPerTeam && selectedTeam2.length === playersPerTeam
   const canCreateEloMatchup = selectedPlayersForElo.length === 4
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-black p-8 flex items-center justify-center">
+        <div className="text-white font-mono text-xl">Loading players...</div>
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-screen bg-black p-8">
@@ -559,6 +729,24 @@ export default function Home() {
                   Current Match
                 </h3>
                 
+                {/* K-Factor Input */}
+                <div className="mb-4 text-center">
+                  <label className="block text-sm font-medium font-mono text-gray-700 mb-2">
+                    K-Factor (ELO adjustment strength)
+                  </label>
+                  <input
+                    type="number"
+                    value={kFactor}
+                    onChange={(e) => setKFactor(Number(e.target.value))}
+                    min="1"
+                    max="100"
+                    className="w-20 px-2 py-1 border border-gray-300 rounded text-center font-mono"
+                  />
+                  <p className="text-xs text-gray-500 mt-1">
+                    Higher = bigger rating changes (default: 32)
+                  </p>
+                </div>
+                
                 <div className="flex justify-between items-center mb-6">
                   {/* Team 1 */}
                   <div className="text-center">
@@ -624,6 +812,7 @@ export default function Home() {
                     </div>
                     <div className="text-xs text-gray-500">
                       Winner: Team {game.winner}
+                      {game.k_factor && <span className="ml-2">K: {game.k_factor}</span>}
                     </div>
                   </div>
                 </div>
